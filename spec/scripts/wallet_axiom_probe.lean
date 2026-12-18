@@ -206,6 +206,12 @@ import BitcoinProofs.Wallet.Taproot.Program
 #print axioms BitcoinProofs.Wallet.Desc.addChecksum_eq
 #print axioms BitcoinProofs.Wallet.Desc.checkChecksum_multiple
 #print axioms BitcoinProofs.Wallet.Desc.checkChecksum_missing
+#print axioms BitcoinProofs.Wallet.Desc.splitOn_hash_append
+#print axioms BitcoinProofs.Wallet.Desc.addChecksum_length_of_valid
+#print axioms BitcoinProofs.Wallet.Desc.checkChecksum_checksumLength
+#print axioms BitcoinProofs.Wallet.Desc.parse_checksumLength
+#print axioms BitcoinProofs.Wallet.Desc.checkChecksum_mismatch
+#print axioms BitcoinProofs.Wallet.Desc.parse_checksumMismatch
 
 -- spec/proofs/BitcoinProofs/Wallet/Desc/Expand.lean
 #print axioms BitcoinProofs.Wallet.Desc.expand?_eq_spec

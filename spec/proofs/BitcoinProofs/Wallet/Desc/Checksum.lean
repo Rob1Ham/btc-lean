@@ -29,10 +29,16 @@ rows.
 * No error-detection distance or collision-resistance claim is made; the
   checksum remains a typo detector.
 * `DESC-002` (the three-character class grouping) is not proved here.
-* `DESC-008`/`DESC-009` are not proved here: their obligations quantify
-  over `payload ++ "#" ++ checksum`, and this file does not develop the
-  missing `String.splitOn` append lemmas.  The definitions themselves are
-  unchanged.
+* `DESC-008`/`DESC-009`: the append-shaped obligations are proved in the final
+  section (`checkChecksum_checksumLength`, `checkChecksum_mismatch`, and their
+  `parse` corollaries). They rest on `splitOn_hash_append`, which shows that
+  `String.splitOn "#"` splits `payload ++ "#" ++ checksum` into exactly the two
+  parts when neither contains `#`; Lean core has no lemma for the legacy,
+  position-based `splitOn`, so the file proves it. The rows are not re-tagged
+  here; the row ledger and obligation register are left unchanged.
+* `DESC-005`: `addChecksum_length_of_valid` adds the guarded statement (a valid
+  payload gets `#` plus an eight-character suffix) next to the unconditional
+  `addChecksum_eq`.
 * `Parse` still decides descriptor grammar; nothing here claims that a
   checksum-valid payload parses to a valid descriptor (`DESC-010`).
 -/
@@ -205,5 +211,291 @@ theorem checkChecksum_missing (input : String)
   · cases rest with
     | nil => simp [hp]
     | cons q rest => simp_all
+
+/-! ## `String.splitOn "#"` on `payload ++ "#" ++ checksum`
+
+`DESC-008`/`DESC-009` quantify over `payload ++ "#" ++ checksum`.  Lean core
+ships no lemma about the legacy, position-based `String.splitOn`, so this
+section proves the one fact the gate needs: when neither side contains `#`,
+splitting `payload ++ "#" ++ checksum` at `"#"` gives `[payload, checksum]`.
+The proof tracks byte positions with `sz`, the UTF-8 size of a character
+list, and runs `String.splitOnAux` against `List.splitOnP`. -/
+
+namespace SplitOnHash
+
+open String
+
+/-- UTF-8 byte size of a character list. -/
+private def sz (l : List Char) : Nat := (l.map Char.utf8Size).sum
+
+private theorem sz_nil : sz [] = 0 := rfl
+private theorem sz_cons (c : Char) (l : List Char) : sz (c :: l) = c.utf8Size + sz l := by simp [sz]
+private theorem sz_append (a b : List Char) : sz (a ++ b) = sz a + sz b := by simp [sz]
+
+private theorem size_eq (l : List Char) : (String.ofList l).utf8ByteSize = sz l := by
+  induction l with
+  | nil => simp [sz]
+  | cons c l ih =>
+    rw [sz_cons, ← ih]
+    have : String.ofList (c :: l) = String.singleton c ++ String.ofList l := by
+      apply String.toList_injective; simp
+    rw [this, String.utf8ByteSize_append, String.utf8ByteSize_singleton]
+
+
+private theorem getAux (A : List Char) (c : Char) (B : List Char) (i : Nat) :
+    Pos.Raw.utf8GetAux (A ++ c :: B) ⟨i⟩ ⟨i + sz A⟩ = c := by
+  induction A generalizing i with
+  | nil => simp [Pos.Raw.utf8GetAux, sz]
+  | cons a A ih =>
+    simp only [List.cons_append, Pos.Raw.utf8GetAux]
+    rw [if_neg]
+    · have := ih (i + a.utf8Size)
+      have e : (⟨i⟩ : Pos.Raw) + a = ⟨i + a.utf8Size⟩ := rfl
+      rw [e]
+      have e2 : i + sz (a :: A) = i + a.utf8Size + sz A := by rw [sz_cons]; omega
+      rw [e2]; exact this
+    · intro h
+      have h' := congrArg Pos.Raw.byteIdx h
+      have := Char.utf8Size_pos a
+      simp [sz_cons] at h'
+      omega
+
+private theorem get_at (P Q : List Char) (c : Char) (B : List Char) :
+    Pos.Raw.get (String.ofList (P ++ Q ++ c :: B)) ⟨sz (P ++ Q)⟩ = c := by
+  unfold Pos.Raw.get
+  have := getAux (P ++ Q) c B 0
+  simpa using this
+
+private theorem go2_eq (A R : List Char) (i : Nat) :
+    Pos.Raw.extract.go₂ (A ++ R) ⟨i⟩ ⟨i + sz A⟩ = A := by
+  induction A generalizing i with
+  | nil => cases R <;> simp [Pos.Raw.extract.go₂, sz]
+  | cons a A ih =>
+    simp only [List.cons_append, Pos.Raw.extract.go₂]
+    rw [if_neg]
+    · have e : (⟨i⟩ : Pos.Raw) + a = ⟨i + a.utf8Size⟩ := rfl
+      have e2 : i + sz (a :: A) = i + a.utf8Size + sz A := by rw [sz_cons]; omega
+      rw [e, e2, ih]
+    · intro h
+      have h' := congrArg Pos.Raw.byteIdx h
+      have := Char.utf8Size_pos a
+      simp [sz_cons] at h'
+      omega
+
+private theorem go1_eq (P R : List Char) (i e : Nat) :
+    Pos.Raw.extract.go₁ (P ++ R) ⟨i⟩ ⟨i + sz P⟩ ⟨e⟩ = Pos.Raw.extract.go₂ R ⟨i + sz P⟩ ⟨e⟩ := by
+  induction P generalizing i with
+  | nil => cases R <;> simp [Pos.Raw.extract.go₁, Pos.Raw.extract.go₂, sz]
+  | cons a P ih =>
+    simp only [List.cons_append, Pos.Raw.extract.go₁]
+    rw [if_neg]
+    · have e1 : (⟨i⟩ : Pos.Raw) + a = ⟨i + a.utf8Size⟩ := rfl
+      have e2 : i + sz (a :: P) = i + a.utf8Size + sz P := by rw [sz_cons]; omega
+      rw [e1, e2, ih]
+    · intro h
+      have h' := congrArg Pos.Raw.byteIdx h
+      have := Char.utf8Size_pos a
+      simp [sz_cons] at h'
+      omega
+
+private theorem extract_at (P Q R : List Char) :
+    Pos.Raw.extract (String.ofList (P ++ Q ++ R)) ⟨sz P⟩ ⟨sz (P ++ Q)⟩ = String.ofList Q := by
+  unfold Pos.Raw.extract
+  simp only [String.toList_ofList]
+  by_cases hQ : Q = []
+  · subst hQ; simp [sz]
+  · have : 0 < sz Q := by
+      cases Q with
+      | nil => exact absurd rfl hQ
+      | cons q Q => rw [sz_cons]; have := Char.utf8Size_pos q; omega
+    rw [if_neg (by simp [sz_append]; omega)]
+    have h1 := go1_eq P (Q ++ R) 0 (sz (P ++ Q))
+    rw [List.append_assoc]
+    simp only [Nat.zero_add] at h1
+    rw [show (0 : Pos.Raw) = ⟨0⟩ from rfl, h1]
+    have h2 := go2_eq Q R (sz P)
+    rw [sz_append]
+    rw [h2]
+
+private theorem sep_get : Pos.Raw.get "#" (0 : Pos.Raw) = '#' := by decide
+private theorem sep_next : Pos.Raw.next "#" (0 : Pos.Raw) = ⟨1⟩ := by decide
+private theorem sep_atEnd : Pos.Raw.atEnd "#" (⟨1⟩ : Pos.Raw) = true := by decide
+
+private theorem aux_nil (P Q : List Char) (r : List String) :
+    String.splitOnAux (String.ofList (P ++ Q)) "#" ⟨sz P⟩ ⟨sz (P ++ Q)⟩ 0 r
+      = (String.ofList Q :: r).reverse := by
+  rw [String.splitOnAux]
+  have hend : Pos.Raw.atEnd (String.ofList (P ++ Q)) ⟨sz (P ++ Q)⟩ = true := by
+    simp [Pos.Raw.atEnd, size_eq, sz_append]
+  rw [if_pos hend]
+  have := extract_at P Q []
+  simp only [List.append_nil] at this
+  rw [this]
+
+private theorem aux_cons (P Q : List Char) (c : Char) (R : List Char) (r : List String) :
+    String.splitOnAux (String.ofList (P ++ Q ++ c :: R)) "#" ⟨sz P⟩ ⟨sz (P ++ Q)⟩ 0 r
+      = if c = '#' then
+          String.splitOnAux (String.ofList (P ++ Q ++ c :: R)) "#" ⟨sz (P ++ Q ++ [c])⟩ ⟨sz (P ++ Q ++ [c])⟩ 0
+            (String.ofList Q :: r)
+        else
+          String.splitOnAux (String.ofList (P ++ Q ++ c :: R)) "#" ⟨sz P⟩ ⟨sz (P ++ Q ++ [c])⟩ 0 r := by
+  rw [String.splitOnAux]
+  have hend : Pos.Raw.atEnd (String.ofList (P ++ Q ++ c :: R)) ⟨sz (P ++ Q)⟩ = false := by
+    have := Char.utf8Size_pos c
+    simp only [Pos.Raw.atEnd, size_eq, sz_append, sz_cons, decide_eq_false_iff_not, ge_iff_le, not_le]
+    omega
+  rw [if_neg (by rw [hend]; simp)]
+  rw [get_at P Q c R, sep_get]
+  have hnext : Pos.Raw.next (String.ofList (P ++ Q ++ c :: R)) ⟨sz (P ++ Q)⟩ = ⟨sz (P ++ Q ++ [c])⟩ := by
+    unfold Pos.Raw.next
+    rw [get_at P Q c R]
+    have hs : sz (P ++ Q ++ [c]) = sz (P ++ Q) + c.utf8Size := by
+      simp [sz_append, sz_cons, sz_nil]; omega
+    rw [hs]
+    rfl
+  have hun : (⟨sz (P ++ Q ++ ['#'])⟩ : Pos.Raw).unoffsetBy ⟨1⟩ = ⟨sz (P ++ Q)⟩ := by
+    apply Pos.Raw.ext
+    simp [Pos.Raw.byteIdx_unoffsetBy, sz_append, sz_cons, sz_nil]
+    have : ('#' : Char).utf8Size = 1 := by decide
+    omega
+  by_cases hc : c = '#'
+  · subst hc
+    simp only [beq_self_eq_true, if_true]
+    rw [sep_next, sep_atEnd, hnext, if_pos rfl, hun, extract_at P Q ('#' :: R)]
+  · have hb : (c == '#') = false := by simpa using hc
+    simp only [hb, Bool.false_eq_true, if_false, hc]
+    rw [Pos.Raw.unoffsetBy_zero, hnext]
+
+private theorem aux_main (R : List Char) : ∀ (P Q : List Char) (r : List String),
+    (∀ x ∈ Q, x ≠ '#') →
+    String.splitOnAux (String.ofList (P ++ Q ++ R)) "#" ⟨sz P⟩ ⟨sz (P ++ Q)⟩ 0 r
+      = r.reverse ++ ((Q ++ R).splitOnP (· == '#')).map String.ofList := by
+  induction R with
+  | nil =>
+    intro P Q r hQ
+    rw [List.append_nil, aux_nil, List.append_nil]
+    rw [List.splitOnP_eq_singleton (by simpa using hQ)]
+    simp
+  | cons c R ih =>
+    intro P Q r hQ
+    rw [aux_cons]
+    by_cases hc : c = '#'
+    · subst hc
+      simp only [if_true]
+      have h := ih (P ++ Q ++ ['#']) [] (String.ofList Q :: r) (by simp)
+      simp only [List.append_nil] at h
+      rw [show P ++ Q ++ '#' :: R = P ++ Q ++ ['#'] ++ R by simp, h]
+      rw [show (Q ++ '#' :: R) = Q ++ '#' :: R from rfl,
+        List.splitOnP_append_cons_of_forall_mem (by simpa using hQ) '#' (by simp) R]
+      simp
+    · rw [if_neg hc]
+      have hQ' : ∀ x ∈ Q ++ [c], x ≠ '#' := by
+        intro x hx
+        rcases List.mem_append.mp hx with h | h
+        · exact hQ x h
+        · simp at h; subst h; exact hc
+      have h := ih P (Q ++ [c]) r hQ'
+      rw [show P ++ Q ++ c :: R = P ++ (Q ++ [c]) ++ R by simp,
+        show P ++ Q ++ [c] = P ++ (Q ++ [c]) by simp, h]
+      simp
+
+end SplitOnHash
+
+open SplitOnHash in
+/-- Splitting `payload ++ "#" ++ checksum` at `"#"` yields exactly the two
+parts when neither contains `#`. -/
+theorem splitOn_hash_append (payload checksum : String)
+    (h1 : ¬ payload.toList.contains '#') (h2 : ¬ checksum.toList.contains '#') :
+    (payload ++ "#" ++ checksum).splitOn "#" = [payload, checksum] := by
+  have hp : ∀ x ∈ payload.toList, x ≠ '#' := by
+    intro x hx hxe; subst hxe; exact h1 (by simpa using hx)
+  have hc : ∀ x ∈ checksum.toList, x ≠ '#' := by
+    intro x hx hxe; subst hxe; exact h2 (by simpa using hx)
+  have hs : payload ++ "#" ++ checksum
+      = String.ofList ([] ++ [] ++ (payload.toList ++ '#' :: checksum.toList)) := by
+    apply String.toList_injective
+    simp
+  unfold String.splitOn
+  rw [if_neg (by decide), hs]
+  have h := aux_main (payload.toList ++ '#' :: checksum.toList) [] [] [] (by simp)
+  refine Eq.trans h ?_
+  simp only [List.reverse_nil, List.nil_append]
+  rw [List.splitOnP_append_cons_of_forall_mem (by simpa using hp) '#' (by simp),
+    List.splitOnP_eq_singleton (by simpa using hc)]
+  simp
+
+/-! ## Checksum gate rejections (`DESC-005`, `DESC-008`, `DESC-009`) -/
+
+/-- **DESC-005 (guarded form).** When the payload is valid, `AddChecksum`
+appends `#` and an eight-character checksum, so the result is nine
+characters longer than the payload and its suffix is the computed
+checksum. -/
+theorem addChecksum_length_of_valid (payload : String)
+    (h : descriptorChecksum payload ≠ "") :
+    (addChecksum payload).length = payload.length + 9 ∧
+      (addChecksum payload).toList.drop (payload.length + 1) =
+        (descriptorChecksum payload).toList := by
+  have h8 : (descriptorChecksum payload).length = 8 := by
+    unfold descriptorChecksum at h ⊢
+    split at h
+    · exact absurd rfl h
+    · simp
+  rw [addChecksum_eq]
+  have hl : (payload ++ "#" ++ descriptorChecksum payload).toList =
+      payload.toList ++ '#' :: (descriptorChecksum payload).toList := by simp
+  have hp : payload.toList.length = payload.length := String.length_toList
+  have hd : (descriptorChecksum payload).toList.length = 8 := by
+    rw [String.length_toList]; exact h8
+  have hlen : (payload ++ "#" ++ descriptorChecksum payload).length =
+      payload.length + 9 := by
+    rw [← String.length_toList, hl]
+    simp only [List.length_append, List.length_cons, hd, hp]
+  refine ⟨hlen, ?_⟩
+  rw [hl, show payload.length + 1 = (payload.toList ++ ['#']).length by simp [hp]]
+  simp
+
+/-- **DESC-008.** With no checksum-separator inside either part, a checksum
+whose length is not eight is rejected with `checksumLength`. -/
+theorem checkChecksum_checksumLength (payload checksum : String)
+    (h1 : ¬ payload.toList.contains '#') (h2 : ¬ checksum.toList.contains '#')
+    (h3 : checksum.length ≠ 8) :
+    checkChecksum (payload ++ "#" ++ checksum) false =
+      .error (DescriptorError.checksumLength checksum.length) := by
+  unfold checkChecksum
+  simp [splitOn_hash_append payload checksum h1 h2, h3]
+
+/-- `DESC-008`, parser level: no descriptor is returned. -/
+theorem parse_checksumLength (payload checksum : String)
+    (h1 : ¬ payload.toList.contains '#') (h2 : ¬ checksum.toList.contains '#')
+    (h3 : checksum.length ≠ 8) :
+    parse (payload ++ "#" ++ checksum) =
+      .error (DescriptorError.checksumLength checksum.length) := by
+  unfold parse parseWithChecksum
+  rw [checkChecksum_checksumLength payload checksum h1 h2 h3]
+
+/-- **DESC-009.** An eight-character checksum that differs from the computed
+checksum of a valid payload is rejected with `checksumMismatch`. -/
+theorem checkChecksum_mismatch (payload checksum : String)
+    (h1 : ¬ payload.toList.contains '#') (h2 : ¬ checksum.toList.contains '#')
+    (h8 : checksum.length = 8) (hc : descriptorChecksum payload ≠ "")
+    (hne : checksum ≠ descriptorChecksum payload) :
+    checkChecksum (payload ++ "#" ++ checksum) false =
+      .error (DescriptorError.checksumMismatch checksum (descriptorChecksum payload)) := by
+  unfold checkChecksum
+  have hemp : (descriptorChecksum payload).isEmpty = false := by
+    cases hs : (descriptorChecksum payload).isEmpty
+    · rfl
+    · exact absurd (String.isEmpty_iff.mp hs) hc
+  simp [splitOn_hash_append payload checksum h1 h2, h8, hemp, hne]
+
+/-- `DESC-009`, parser level: no descriptor is returned. -/
+theorem parse_checksumMismatch (payload checksum : String)
+    (h1 : ¬ payload.toList.contains '#') (h2 : ¬ checksum.toList.contains '#')
+    (h8 : checksum.length = 8) (hc : descriptorChecksum payload ≠ "")
+    (hne : checksum ≠ descriptorChecksum payload) :
+    parse (payload ++ "#" ++ checksum) =
+      .error (DescriptorError.checksumMismatch checksum (descriptorChecksum payload)) := by
+  unfold parse parseWithChecksum
+  rw [checkChecksum_mismatch payload checksum h1 h2 h8 hc hne]
 
 end BitcoinProofs.Wallet.Desc
