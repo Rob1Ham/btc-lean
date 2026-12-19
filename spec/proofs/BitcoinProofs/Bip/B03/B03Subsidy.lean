@@ -32,6 +32,9 @@ Ground truth (VERIFIED):
 * **C5 (cap exactness)**: total supply over all heights =
   `Σ_{k<33} 210000 · (50·COIN >> k) = 2_099_999_997_690_000 sats`
   = 21M − 2_310_000 sats, strictly below `MAX_MONEY = 2_100_000_000_000_000`.
+* **C9 (cap at every height)**: the cumulative subsidy `totalSupplyAt n` of the
+  first `n` blocks is `≤ 2_099_999_997_690_000 < MAX_MONEY` for every `n`, and
+  equals the C5 total from height `33·210000` on.
 
 Traceability: rules.yaml rows `INV-033` (bip_cve "BIP42") and `BLK-090`
 (duplicate, bip_cve "—"), both `status: implemented` with `lean_target:
@@ -280,5 +283,118 @@ theorem subsidy_antitone : ∀ a b, a ≤ b → getBlockSubsidy b ≤ getBlockSu
   · -- b at halvings ≥ 64: subsidy 0
     rw [subsidy_eq_zero b hb]
     exact Nat.zero_le _
+
+/-! ## C9 — running supply at every height stays below the cap
+
+C5 above is a statement about the closed 33-epoch sum. C9 is the per-height
+form: the cumulative subsidy of blocks `0 … n-1` is bounded for *every* `n`,
+so no chain prefix can exceed `MAX_MONEY` from subsidy alone. -/
+
+/-- Cumulative subsidy paid by the first `n` blocks (heights `0 … n-1`). -/
+def totalSupplyAt : Nat → Nat
+  | 0 => 0
+  | n + 1 => totalSupplyAt n + getBlockSubsidy n
+
+/-- Per-block subsidy of epoch `k` (every height in the epoch pays the same). -/
+private def epochReward (k : Nat) : Nat := getBlockSubsidy (210000 * k)
+
+/-- Total paid by the first `k` complete epochs. -/
+private def epochTotal : Nat → Nat
+  | 0 => 0
+  | k + 1 => epochTotal k + 210000 * epochReward k
+
+private theorem subsidy_in_epoch (k i : Nat) (hi : i < 210000) :
+    getBlockSubsidy (210000 * k + i) = epochReward k := by
+  unfold epochReward getBlockSubsidy halvingsAt
+  have h1 : (210000 * k + i) / 210000 = k := by omega
+  have h2 : 210000 * k / 210000 = k := by omega
+  rw [h1, h2]
+
+private theorem supplyAt_within_epoch (k : Nat)
+    (hbase : totalSupplyAt (210000 * k) = epochTotal k) :
+    ∀ i, i ≤ 210000 → totalSupplyAt (210000 * k + i) = epochTotal k + i * epochReward k := by
+  intro i
+  induction i with
+  | zero =>
+    intro _
+    simpa using hbase
+  | succ i ih =>
+    intro hi
+    rw [← Nat.add_assoc]
+    show totalSupplyAt (210000 * k + i) + getBlockSubsidy (210000 * k + i)
+        = epochTotal k + (i + 1) * epochReward k
+    rw [ih (by omega), subsidy_in_epoch k i (by omega), Nat.add_mul, Nat.one_mul,
+      Nat.add_assoc]
+
+private theorem supplyAt_epoch_start (k : Nat) :
+    totalSupplyAt (210000 * k) = epochTotal k := by
+  induction k with
+  | zero => rfl
+  | succ k ih =>
+    show totalSupplyAt (210000 * (k + 1)) = epochTotal k + 210000 * epochReward k
+    have h : 210000 * (k + 1) = 210000 * k + 210000 := by omega
+    rw [h]
+    exact supplyAt_within_epoch k ih 210000 (Nat.le_refl _)
+
+private theorem supplyAt_eq_epoch (n : Nat) :
+    totalSupplyAt n = epochTotal (n / 210000) + n % 210000 * epochReward (n / 210000) := by
+  have hn : n = 210000 * (n / 210000) + n % 210000 := by omega
+  have hi : n % 210000 ≤ 210000 := by omega
+  calc totalSupplyAt n = totalSupplyAt (210000 * (n / 210000) + n % 210000) :=
+        congrArg totalSupplyAt hn
+    _ = _ := supplyAt_within_epoch _ (supplyAt_epoch_start _) _ hi
+
+private theorem epochReward_zero_of_ge_33 (k : Nat) (hk : 33 ≤ k) : epochReward k = 0 := by
+  unfold epochReward
+  exact subsidy_zero_of_ge_epoch33 _ (by omega)
+
+private theorem epochTotal_stable (j : Nat) : epochTotal (33 + j) = epochTotal 33 := by
+  induction j with
+  | zero => rfl
+  | succ j ih =>
+    rw [← Nat.add_assoc]
+    show epochTotal (33 + j) + 210000 * epochReward (33 + j) = epochTotal 33
+    rw [epochReward_zero_of_ge_33 _ (Nat.le_add_right 33 j), Nat.mul_zero, Nat.add_zero, ih]
+
+private theorem epochTotal_mono (k j : Nat) : epochTotal k ≤ epochTotal (k + j) := by
+  induction j with
+  | zero => exact Nat.le_refl _
+  | succ j ih =>
+    rw [← Nat.add_assoc]
+    show epochTotal k ≤ epochTotal (k + j) + 210000 * epochReward (k + j)
+    exact Nat.le_trans ih (Nat.le_add_right _ _)
+
+private theorem epochTotal_33 : epochTotal 33 = 2099999997690000 := by decide
+
+/-- C9 (bound): every prefix of the chain has paid at most the exact C5 total. -/
+theorem totalSupplyAt_le (n : Nat) : totalSupplyAt n ≤ 2099999997690000 := by
+  rw [supplyAt_eq_epoch]
+  have hi : n % 210000 ≤ 210000 := by omega
+  have h1 : epochTotal (n / 210000) + n % 210000 * epochReward (n / 210000)
+      ≤ epochTotal (n / 210000) + 210000 * epochReward (n / 210000) :=
+    Nat.add_le_add (Nat.le_refl _) (Nat.mul_le_mul hi (Nat.le_refl _))
+  have h2 : epochTotal (n / 210000 + 1) ≤ epochTotal 33 := by
+    have := epochTotal_mono (n / 210000 + 1) 33
+    rw [Nat.add_comm (n / 210000 + 1) 33, epochTotal_stable] at this
+    exact this
+  rw [epochTotal_33] at h2
+  exact Nat.le_trans h1 h2
+
+/-- C9 (cap, every height): the cumulative subsidy after any number of blocks
+is strictly below the tree's `MAX_MONEY`. -/
+theorem totalSupplyAt_lt_MAX_MONEY (n : Nat) :
+    (totalSupplyAt n : Int) < Bitcoin.Data.MAX_MONEY := by
+  have h := totalSupplyAt_le n
+  unfold Bitcoin.Data.MAX_MONEY Bitcoin.Data.COIN
+  omega
+
+/-- C9 (limit): from height `33 · 210000` on, the cumulative subsidy is exactly
+the C5 total (so the bound is tight and `totalSupply` is its limit). -/
+theorem totalSupplyAt_eq_final (n : Nat) (hn : 33 * 210000 ≤ n) :
+    totalSupplyAt n = totalSupply := by
+  rw [supplyAt_eq_epoch, epochReward_zero_of_ge_33 (n / 210000) (by omega), Nat.mul_zero,
+    Nat.add_zero]
+  obtain ⟨j, hj⟩ : ∃ j, n / 210000 = 33 + j := ⟨n / 210000 - 33, by omega⟩
+  rw [hj, epochTotal_stable, epochTotal_33, totalSupply_exact]
 
 end BitcoinProofs.Bip.B03
